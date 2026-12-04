@@ -5261,7 +5261,7 @@ fn get_installed_voices() -> Result<Vec<String>, String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn parse_voice_names(output: &str) -> Result<Vec<String>, String> {
     let value: serde_json::Value =
         serde_json::from_str(output).map_err(|error| format!("Invalid voice list: {error}"))?;
