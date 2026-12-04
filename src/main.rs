@@ -2899,9 +2899,7 @@ impl eframe::App for AiBuddyApp {
                             });
                         });
                 });
-            if continue_to_app
-                || self.startup_screen_started.elapsed() >= Duration::from_secs(3)
-            {
+            if continue_to_app || self.startup_screen_started.elapsed() >= Duration::from_secs(3) {
                 self.startup_screen_open = false;
             } else {
                 context.request_repaint_after(Duration::from_millis(100));
