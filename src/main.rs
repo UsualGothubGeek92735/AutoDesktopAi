@@ -16,7 +16,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use arboard::Clipboard;
@@ -733,6 +733,8 @@ struct AiBuddyApp {
     app_settings_error: Option<String>,
     settings_open: bool,
     settings_section: SettingsSection,
+    startup_screen_open: bool,
+    startup_screen_started: Instant,
     onboarding_open: bool,
     onboarding_name: String,
     ai_cursor_active: bool,
@@ -893,6 +895,8 @@ impl AiBuddyApp {
             app_settings_error,
             settings_open: false,
             settings_section: SettingsSection::Voice,
+            startup_screen_open: true,
+            startup_screen_started: Instant::now(),
             onboarding_open,
             onboarding_name: String::new(),
             ai_cursor_active: false,
@@ -2828,7 +2832,83 @@ impl eframe::App for AiBuddyApp {
             self.start_local_model_setup(context);
         }
 
-        if self.onboarding_open {
+        if self.startup_screen_open {
+            let mut continue_to_app = false;
+            egui::Window::new("AI Buddy startup")
+                .title_bar(false)
+                .resizable(false)
+                .collapsible(false)
+                .fixed_size(egui::vec2(500.0, 310.0))
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(context, |ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(29, 34, 41))
+                        .corner_radius(egui::CornerRadius::same(16))
+                        .inner_margin(egui::Margin::same(24))
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add(egui::Image::new((
+                                    self.logo_texture.id(),
+                                    egui::vec2(64.0, 64.0),
+                                )));
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new("AI Buddy is starting")
+                                        .size(24.0)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(226, 233, 241)),
+                                );
+                                ui.label(
+                                    egui::RichText::new("Your private, local desktop assistant")
+                                        .color(egui::Color32::from_rgb(166, 177, 190)),
+                                );
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new());
+                                    ui.label(match &self.local_model_state {
+                                        LocalModelState::Checking => {
+                                            "Checking your recommended local model…"
+                                        }
+                                        LocalModelState::Pulling => {
+                                            "Preparing your local model…"
+                                        }
+                                        LocalModelState::Ready => "Local AI is ready.",
+                                        LocalModelState::Failed(_) => {
+                                            "Model setup needs attention."
+                                        }
+                                    });
+                                });
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Image::new((
+                                        self.vscode_logo_texture.id(),
+                                        egui::vec2(22.0, 22.0),
+                                    )));
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Built with Visual Studio Code · AI runs locally with Ollama",
+                                        )
+                                        .small()
+                                        .color(egui::Color32::from_rgb(166, 177, 190)),
+                                    );
+                                });
+                                ui.add_space(10.0);
+                                if ui.button("Continue to AI Buddy").clicked() {
+                                    continue_to_app = true;
+                                }
+                            });
+                        });
+                });
+            if continue_to_app
+                || self.startup_screen_started.elapsed() >= Duration::from_secs(3)
+            {
+                self.startup_screen_open = false;
+            } else {
+                context.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+
+        if self.onboarding_open && !self.startup_screen_open {
             let mut continue_onboarding = false;
             egui::Window::new("Welcome to AI Buddy")
                 .collapsible(false)
@@ -2979,6 +3059,50 @@ impl eframe::App for AiBuddyApp {
                             .size(22.0)
                             .strong(),
                     );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let safe_mode_enabled = self.app_settings.safe_mode;
+                        let button_text = if safe_mode_enabled {
+                            egui::RichText::new("Safe Mode is ON · Disable")
+                                .strong()
+                                .color(egui::Color32::WHITE)
+                        } else {
+                            egui::RichText::new("Enable Safe Mode")
+                                .strong()
+                                .color(egui::Color32::WHITE)
+                        };
+                        let button_color = if safe_mode_enabled {
+                            egui::Color32::from_rgb(39, 105, 88)
+                        } else {
+                            egui::Color32::from_rgb(155, 43, 43)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(button_text)
+                                    .fill(button_color)
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        if safe_mode_enabled {
+                                            egui::Color32::from_rgb(83, 183, 151)
+                                        } else {
+                                            egui::Color32::from_rgb(235, 105, 105)
+                                        },
+                                    ))
+                                    .corner_radius(egui::CornerRadius::same(8)),
+                            )
+                            .clicked()
+                        {
+                            self.app_settings.safe_mode = !safe_mode_enabled;
+                            safe_mode_activated = self.app_settings.safe_mode;
+                            safe_mode_deactivated = !self.app_settings.safe_mode;
+                            changed = true;
+                        }
+                        ui.label(if safe_mode_enabled {
+                            "AI computer actions are blocked."
+                        } else {
+                            "When enabled, AI Buddy cannot access or change your computer."
+                        });
+                    });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -3505,26 +3629,8 @@ impl eframe::App for AiBuddyApp {
                             }
                         }
                         SettingsSection::Automation => {
-                            ui.heading("Safe Mode and automatic file tasks");
-                            let safe_mode_changed = ui
-                                .checkbox(
-                                    &mut self.app_settings.safe_mode,
-                                    "Safe Mode — block AI access to this computer",
-                                )
-                                .changed();
-                            safe_mode_activated =
-                                safe_mode_changed && self.app_settings.safe_mode;
-                            safe_mode_deactivated =
-                                safe_mode_changed && !self.app_settings.safe_mode;
-                            changed |= safe_mode_changed;
-                            if self.app_settings.safe_mode {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(124, 222, 202),
-                                    "On: AI actions, file access, app launches, screenshots, and desktop control are blocked.",
-                                );
-                            }
-                            ui.separator();
                             ui.heading("Automatic file tasks");
+                            ui.separator();
                             ui.label(
                                 "AI Buddy never elevates privileges. Automatic file tasks are restricted to this dedicated workspace:",
                             );
