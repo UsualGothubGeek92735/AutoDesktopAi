@@ -1,4 +1,6 @@
-# AI Buddy
+# AutoDesktopAi
+
+AI Buddy is the desktop application in this repository.
 
 A native Windows and Linux desktop assistant that uses a locally running Ollama model. It has no hosted-service message quota; the model context window and PC resources still apply.
 
