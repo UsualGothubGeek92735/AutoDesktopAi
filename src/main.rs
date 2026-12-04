@@ -6920,8 +6920,8 @@ mod tests {
         );
         assert!(
             validate_action(AgentAction::DesktopClick {
-                x: screen.left,
-                y: screen.top,
+                x: 10,
+                y: 10,
                 button: "middle".to_owned(),
             })
             .is_err()
