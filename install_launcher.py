@@ -37,6 +37,9 @@ def copy_installation(destination: Path) -> Path:
             raise FileNotFoundError(f"Required installer file is missing: {source}")
 
     shutil.copy2(ROOT / "launcher.py", destination / "launcher.py")
+    build_info = ROOT / "build-info.json"
+    if build_info.is_file():
+        shutil.copy2(build_info, destination / build_info.name)
     system = platform.system()
     binary_name = "AiBuddy.exe" if system == "Windows" else "ai-buddy"
     candidates = (

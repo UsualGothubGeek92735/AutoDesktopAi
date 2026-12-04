@@ -3,13 +3,24 @@
 
 from __future__ import annotations
 
+import json
+import os
 import platform
+import re
 import shutil
 import tempfile
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+BUILD_INFO_NAME = "build-info.json"
+
+
+def build_tag() -> str | None:
+    commit = os.environ.get("GITHUB_SHA", "")
+    if re.fullmatch(r"[0-9a-fA-F]{40}", commit) is None:
+        return None
+    return f"build-{commit[:12].lower()}"
 
 
 def main() -> int:
@@ -51,6 +62,10 @@ def main() -> int:
                 shutil.copy2(source, destination)
             else:
                 raise FileNotFoundError(f"Required bundle file is missing: {source}")
+        (staging / BUILD_INFO_NAME).write_text(
+            json.dumps({"build_tag": build_tag()}, sort_keys=True),
+            encoding="utf-8",
+        )
         shutil.copy2(binary, staging / binary_name)
         with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in staging.rglob("*"):

@@ -23,6 +23,7 @@ jobs:
           python-version: "3.12"
       - name: Test and build Windows app
         run: |
+          python -m unittest discover -s tests
           cargo test --release
           cargo build --release
       - name: Bundle Windows launcher
@@ -52,6 +53,7 @@ jobs:
           python-version: "3.12"
       - name: Test and build Linux app
         run: |
+          python3 -m unittest discover -s tests
           cargo test --release
           cargo build --release
       - name: Package Debian and AppImage builds

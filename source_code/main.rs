@@ -1153,6 +1153,7 @@ impl AiBuddyApp {
             self.desktop_action_count = 0;
         }
         self.desktop_task_active = desktop_mode;
+        self.ai_cursor_active = desktop_mode;
         self.messages.push(ChatMessage {
             role: "user".to_owned(),
             content: prompt,
@@ -3930,6 +3931,7 @@ impl eframe::App for AiBuddyApp {
         #[cfg(windows)]
         if self.ai_cursor_active {
             show_desktop_cursor_overlay(context);
+            context.request_repaint_after(Duration::from_millis(50));
         }
     }
 
@@ -4087,12 +4089,13 @@ fn show_desktop_cursor_overlay(context: &egui::Context) {
             return;
         };
         let pixels_per_point = context.pixels_per_point().max(1.0);
+        let overlay_position = egui::pos2(
+            cursor.x as f32 / pixels_per_point,
+            cursor.y as f32 / pixels_per_point,
+        );
         let viewport = egui::ViewportId::from_hash_of("ai_buddy_desktop_cursor");
         let builder = egui::ViewportBuilder::default()
-            .with_position([
-                cursor.x as f32 / pixels_per_point,
-                cursor.y as f32 / pixels_per_point,
-            ])
+            .with_position([overlay_position.x, overlay_position.y])
             .with_inner_size([150.0, 48.0])
             .with_decorations(false)
             .with_resizable(false)
@@ -4102,6 +4105,8 @@ fn show_desktop_cursor_overlay(context: &egui::Context) {
             .with_taskbar(false)
             .with_active(false);
         context.show_viewport_immediate(viewport, builder, |overlay_context, _| {
+            overlay_context
+                .send_viewport_cmd(egui::ViewportCommand::OuterPosition(overlay_position));
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(overlay_context, |ui| {
