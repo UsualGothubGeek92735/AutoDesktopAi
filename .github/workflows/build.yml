@@ -45,7 +45,7 @@ jobs:
             alsa-utils build-essential cmake curl file pkg-config \
             libasound2-dev libayatana-appindicator3-dev libgl1-mesa-dev \
             libgirepository1.0-dev libgtk-3-dev librsvg2-dev \
-            libx11-dev libxkbcommon-dev
+            libx11-dev libxdo-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
