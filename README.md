@@ -27,7 +27,7 @@ Linux source builds use `cargo run --release` after installing the GTK, X11/Wayl
 
 The **Python launcher installer** is distributed as `AI-Buddy-launcher-windows-x86_64.zip` or `AI-Buddy-launcher-linux-x86_64.zip`. Extract the bundle and run `python install_launcher.py` (Linux: `python3 install_launcher.py`). It installs to the current user's profile, detects the operating system and CPU architecture, and creates a desktop shortcut without administrator rights. If the matching native executable is missing, the launcher can build it from the bundled Rust sources when Rust is installed. Installing a `.deb` through a package manager such as APT normally requires administrator access; APT automatically installs its declared system dependencies, including Python, virtual-environment support, ALSA microphone tools, and XDG utilities. The app installs Vosk and its speech model into your user data folder automatically on first use. The AppImage bundles its speech runtime and model and does not need system Python or `alsa-utils`; it still relies on the host's Linux desktop session and standard glibc compatibility. Use the per-user Python installer if you do not have administrator access.
 
-Linux CI builds produce an x86-64 `.deb` and `.AppImage`. Windows CI builds produce an x86-64 `.exe`. The **Build AI Buddy** workflow publishes build artifacts and creates a uniquely tagged GitHub Release for each successful push to `main`.
+Linux CI builds produce an x86-64 `.deb` and `.AppImage`. Windows CI builds produce an x86-64 `.exe`. The **Build AI Buddy** workflow attaches the executables and installer bundles to a uniquely tagged GitHub Release after each successful push to `main`; it can also be run manually on `main`.
 
 ## Voice and appearance
 
