@@ -6887,22 +6887,36 @@ mod tests {
             }
             .requires_confirmation(false, false)
         );
-        let screen = desktop_screen_bounds().unwrap();
-        assert!(
+        #[cfg(windows)]
+        {
+            let screen = desktop_screen_bounds().unwrap();
+            assert!(
+                validate_action(AgentAction::DesktopClick {
+                    x: screen.left,
+                    y: screen.top,
+                    button: "left".to_owned(),
+                })
+                .is_ok()
+            );
+            assert!(
+                validate_action(AgentAction::DesktopClick {
+                    x: screen.left + screen.width,
+                    y: screen.top,
+                    button: "left".to_owned(),
+                })
+                .is_err()
+            );
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
             validate_action(AgentAction::DesktopClick {
-                x: screen.left,
-                y: screen.top,
+                x: 10,
+                y: 10,
                 button: "left".to_owned(),
             })
-            .is_ok()
-        );
-        assert!(
-            validate_action(AgentAction::DesktopClick {
-                x: screen.left + screen.width,
-                y: screen.top,
-                button: "left".to_owned(),
-            })
-            .is_err()
+            .err()
+            .as_deref(),
+            Some("Desktop control is available only on Windows.")
         );
         assert!(
             validate_action(AgentAction::DesktopClick {
