@@ -1,0 +1,8 @@
+/target/
+/dist/
+/AiBuddy.exe
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]

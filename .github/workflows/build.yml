@@ -1,0 +1,111 @@
+name: Build AI Buddy
+
+"on":
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test and build Windows app
+        run: |
+          cargo test --release
+          cargo build --release
+      - name: Bundle Windows launcher
+        run: python bundle_launcher.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-buddy-windows-x86_64
+          path: |
+            target/release/ai-buddy.exe
+            dist/AI-Buddy-launcher-windows-x86_64.zip
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            alsa-utils build-essential cmake curl file pkg-config \
+            libasound2-dev libayatana-appindicator3-dev libgl1-mesa-dev \
+            libgirepository1.0-dev libgtk-3-dev librsvg2-dev \
+            libx11-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test and build Linux app
+        run: |
+          cargo test --release
+          cargo build --release
+      - name: Package Debian and AppImage builds
+        run: python3 package_linux.py
+      - name: Verify AppImage speech runtime is bundled
+        run: |
+          test -x dist/AI-Buddy.AppDir/usr/lib/ai-buddy/speech-helper/speech-recognizer
+          find dist/AI-Buddy.AppDir/usr/lib/ai-buddy/speech-helper -name libvosk.so -print -quit | grep -q .
+          test -x dist/AI-Buddy.AppDir/usr/bin/arecord
+          test -f dist/AI-Buddy.AppDir/usr/share/ai-buddy/speech-models/vosk-model-small-en-us-0.15/am/final.mdl
+          test -f dist/AI-Buddy.AppDir/usr/share/licenses/ai-buddy/THIRD-PARTY-NOTICES
+      - name: Verify Debian package installs speech dependencies
+        run: |
+          sudo apt-get install -y --no-install-recommends ./dist/ai-buddy_*.deb
+          command -v arecord
+          python3 -m venv "$RUNNER_TEMP/ai-buddy-dependency-check"
+          "$RUNNER_TEMP/ai-buddy-dependency-check/bin/python" -m pip --version
+      - name: Bundle Linux launcher
+        run: python3 bundle_launcher.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-buddy-linux-x86_64
+          path: |
+            dist/ai-buddy_*.deb
+            dist/AI-Buddy-*.AppImage
+            dist/AI-Buddy-launcher-linux-x86_64.zip
+
+  release:
+    name: Publish tagged release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+      - name: Create a release for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="build-${GITHUB_SHA:0:12}"
+          mapfile -d '' assets < <(find release-assets -type f -print0)
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "No build artifacts were downloaded." >&2
+            exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "AutoDesktopAi $tag" \
+              --notes "Automated Windows and Linux builds for commit $GITHUB_SHA."
+          fi

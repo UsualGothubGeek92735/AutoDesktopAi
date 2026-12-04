@@ -1,0 +1,10 @@
+Package: ai-buddy
+Version: 0.1.0
+Section: utils
+Priority: optional
+Architecture: amd64
+Depends: libgtk-3-0, libx11-6, libxkbcommon0, libgl1, libayatana-appindicator3-1, libasound2 | libasound2t64, python3, python3-venv, alsa-utils, xdg-utils
+Recommends: ollama, espeak-ng, gnome-screenshot
+Maintainer: AI Buddy
+Description: Local AI desktop assistant
+ A native desktop assistant that uses a locally running Ollama model.

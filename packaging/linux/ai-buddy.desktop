@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AI Buddy
+Comment=Local AI desktop assistant
+Exec=ai-buddy
+Icon=ai-buddy
+Terminal=false
+Categories=Utility;Accessibility;
+StartupNotify=true
