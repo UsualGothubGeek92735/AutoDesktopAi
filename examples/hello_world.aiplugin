@@ -1,0 +1,11 @@
+{
+  "format_version": 1,
+  "id": "hello-world",
+  "name": "Hello World",
+  "description": "Returns a friendly message using the request provided by AI Buddy.",
+  "language": "python",
+  "runtime": "python",
+  "runtime_args": [],
+  "entrypoint": "main.py",
+  "source": "import json\nimport sys\n\nrequest = json.load(sys.stdin)\nprint(json.dumps({\"text\": f\"Hello! You asked: {request['request']}\"}))\n"
+}

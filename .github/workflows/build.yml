@@ -34,6 +34,10 @@ jobs:
           path: |
             target/release/ai-buddy.exe
             dist/AI-Buddy-launcher-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-buddy-plugin-example
+          path: examples/hello_world.aiplugin
 
   linux:
     runs-on: ubuntu-22.04
