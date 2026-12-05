@@ -49,6 +49,15 @@ static HARDWARE_LIMITS_ENABLED: AtomicBool = AtomicBool::new(true);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 #[cfg(windows)]
+const ES_CONTINUOUS: u32 = 0x80000000;
+#[cfg(windows)]
+const ES_SYSTEM_REQUIRED: u32 = 0x00000001;
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+#[cfg(windows)]
 const LIST_VOICES_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; $OutputEncoding = New-Object System.Text.UTF8Encoding($false); [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name } | ConvertTo-Json -Compress; $s.Dispose()";
 #[cfg(windows)]
 const RECOGNIZE_SPEECH_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; $OutputEncoding = New-Object System.Text.UTF8Encoding($false); [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); Add-Type -AssemblyName System.Speech; $r = New-Object System.Speech.Recognition.SpeechRecognitionEngine; $r.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); $r.SetInputToDefaultAudioDevice(); $result = $r.Recognize([TimeSpan]::FromSeconds(15)); $r.Dispose(); if ($null -eq $result) { throw 'No speech detected within 15 seconds.' }; [Console]::WriteLine($result.Text)";
@@ -544,6 +553,7 @@ struct AppSettings {
     blocked_workspace_folders: Vec<String>,
     blocked_apps: Vec<String>,
     safe_mode: bool,
+    keep_awake_while_display_off: bool,
     #[serde(default)]
     enabled_plugins: Vec<String>,
 }
@@ -570,6 +580,7 @@ impl Default for AppSettings {
             blocked_workspace_folders: Vec::new(),
             blocked_apps: Vec::new(),
             safe_mode: false,
+            keep_awake_while_display_off: false,
             enabled_plugins: Vec::new(),
         }
     }
@@ -599,6 +610,7 @@ enum SettingsSection {
     Voice,
     Privacy,
     Automation,
+    Power,
     Profile,
 }
 
@@ -750,6 +762,8 @@ struct AiBuddyApp {
     result_sender: Sender<ChatEvent>,
     result_receiver: Receiver<ChatEvent>,
     app_settings: AppSettings,
+    keep_awake_active: bool,
+    keep_awake_error: Option<String>,
     safe_mode_flag: Arc<AtomicBool>,
     app_settings_path: PathBuf,
     app_settings_error: Option<String>,
@@ -822,6 +836,14 @@ impl AiBuddyApp {
         HARDWARE_LIMITS_ENABLED.store(app_settings.hardware_limits_enabled, Ordering::Relaxed);
         app_settings.assistant_name = normalized_assistant_name(&app_settings.assistant_name);
         app_settings.nickname = normalized_nickname(&app_settings.nickname);
+        let (keep_awake_active, keep_awake_error) = if app_settings.keep_awake_while_display_off {
+            match set_system_sleep_prevention(true) {
+                Ok(()) => (true, None),
+                Err(error) => (false, Some(error)),
+            }
+        } else {
+            (false, None)
+        };
         let safe_mode_flag = Arc::new(AtomicBool::new(app_settings.safe_mode));
         let assistant_name = app_settings.assistant_name.clone();
         let nickname = app_settings.nickname.clone();
@@ -928,6 +950,8 @@ impl AiBuddyApp {
             result_sender,
             result_receiver,
             app_settings,
+            keep_awake_active,
+            keep_awake_error,
             safe_mode_flag,
             app_settings_path,
             app_settings_error,
@@ -3378,6 +3402,15 @@ impl eframe::App for AiBuddyApp {
                         }
                         if ui
                             .selectable_label(
+                                self.settings_section == SettingsSection::Power,
+                                "Power",
+                            )
+                            .clicked()
+                        {
+                            self.settings_section = SettingsSection::Power;
+                        }
+                        if ui
+                            .selectable_label(
                                 self.settings_section == SettingsSection::Profile,
                                 "Name",
                             )
@@ -4080,6 +4113,49 @@ impl eframe::App for AiBuddyApp {
                                     error,
                                 );
                             }
+                        }
+                        SettingsSection::Power => {
+                            ui.heading("Keep AI Buddy available");
+                            ui.separator();
+                            #[cfg(windows)]
+                            {
+                                let mut keep_awake =
+                                    self.app_settings.keep_awake_while_display_off;
+                                if ui
+                                    .checkbox(
+                                        &mut keep_awake,
+                                        "Keep the PC awake while AI Buddy is running",
+                                    )
+                                    .changed()
+                                {
+                                    match set_system_sleep_prevention(keep_awake) {
+                                        Ok(()) => {
+                                            self.app_settings.keep_awake_while_display_off =
+                                                keep_awake;
+                                            self.keep_awake_active = keep_awake;
+                                            self.keep_awake_error = None;
+                                            changed = true;
+                                        }
+                                        Err(error) => self.keep_awake_error = Some(error),
+                                    }
+                                }
+                                ui.label(
+                                    "Windows may still turn off the display; AI Buddy and its local model can continue running.",
+                                );
+                                ui.label(
+                                    "This does not override manual sleep, hibernation, shutdown, critical-battery actions, or lid-close settings. It uses power while enabled and is released when AI Buddy exits.",
+                                );
+                                if let Some(error) = &self.keep_awake_error {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 100, 100),
+                                        error,
+                                    );
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            ui.label(
+                                "Keeping the computer awake is currently supported only on Windows.",
+                            );
                         }
                         SettingsSection::Profile => {
                             ui.heading("Your profile");
@@ -5304,6 +5380,16 @@ fn partial_json_string_field(json_prefix: &str, field: &str) -> Option<String> {
     None
 }
 
+impl Drop for AiBuddyApp {
+    fn drop(&mut self) {
+        if self.keep_awake_active
+            && let Err(error) = set_system_sleep_prevention(false)
+        {
+            eprintln!("Could not release the keep-awake power request: {error}");
+        }
+    }
+}
+
 fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>, String> {
     let mut decoded = Vec::new();
     loop {
@@ -5627,6 +5713,29 @@ fn normalize_app_settings(settings: &mut AppSettings) {
     settings.enabled_plugins.dedup();
     if !settings.speak_replies_configured {
         settings.speak_replies = false;
+    }
+}
+
+#[cfg(windows)]
+fn set_system_sleep_prevention(enabled: bool) -> Result<(), String> {
+    let flags = if enabled {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    if unsafe { SetThreadExecutionState(flags) } == 0 {
+        Err("Windows could not update the keep-awake power request.".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn set_system_sleep_prevention(enabled: bool) -> Result<(), String> {
+    if enabled {
+        Err("Keeping the computer awake is currently supported only on Windows.".to_owned())
+    } else {
+        Ok(())
     }
 }
 
@@ -8007,6 +8116,7 @@ mod tests {
         assert!(!default_voice.automatic_workspace_actions);
         assert!(default_voice.blocked_workspace_folders.is_empty());
         assert!(!default_voice.safe_mode);
+        assert!(!default_voice.keep_awake_while_display_off);
         let mut legacy_voice: AppSettings =
             serde_json::from_str(r#"{"speak_replies":true}"#).unwrap();
         normalize_app_settings(&mut legacy_voice);
