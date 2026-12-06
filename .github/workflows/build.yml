@@ -60,6 +60,10 @@ jobs:
           python3 -m unittest discover -s tests
           cargo test --release
           cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chromebook-device-probe
+          path: chromebook_device_probe.py
       - name: Package Debian and AppImage builds
         run: python3 package_linux.py
       - name: Verify AppImage speech runtime is bundled
