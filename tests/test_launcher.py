@@ -28,6 +28,18 @@ class ExecutablePathTests(unittest.TestCase):
             launcher.Path("install/ai-buddy"),
         )
 
+    @patch.object(launcher.platform, "system", return_value="Linux")
+    @patch.object(launcher.platform, "machine", return_value="aarch64")
+    def test_selects_raspberry_pi_executable(self, _machine, _system):
+        self.assertEqual(
+            launcher.executable_path(launcher.Path("install")),
+            launcher.Path("install/ai-buddy"),
+        )
+        self.assertEqual(
+            launcher.launcher_asset_name("Linux", "aarch64"),
+            "AI-Buddy-launcher-linux-aarch64.zip",
+        )
+
     @patch.object(launcher.platform, "system", return_value="Darwin")
     @patch.object(launcher.platform, "machine", return_value="x86_64")
     def test_rejects_unsupported_operating_system(self, _machine, _system):
@@ -35,16 +47,16 @@ class ExecutablePathTests(unittest.TestCase):
             launcher.executable_path(launcher.Path("install"))
 
     @patch.object(launcher.platform, "system", return_value="Linux")
-    @patch.object(launcher.platform, "machine", return_value="aarch64")
+    @patch.object(launcher.platform, "machine", return_value="armv7l")
     def test_rejects_unsupported_architecture(self, _machine, _system):
-        with self.assertRaisesRegex(RuntimeError, "does not support the aarch64"):
+        with self.assertRaisesRegex(RuntimeError, "does not support the armv7l"):
             launcher.executable_path(launcher.Path("install"))
 
 
 class LauncherUpdateTests(unittest.TestCase):
     build_tag = "build-0123456789ab"
 
-    def make_release(self, binary_name, binary, system="Windows"):
+    def make_release(self, binary_name, binary, system="Windows", machine=None):
         archive_buffer = BytesIO()
         with zipfile.ZipFile(archive_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr(binary_name, binary)
@@ -53,7 +65,7 @@ class LauncherUpdateTests(unittest.TestCase):
                 json.dumps({"build_tag": self.build_tag}),
             )
         payload = archive_buffer.getvalue()
-        asset_name = launcher.launcher_asset_name(system)
+        asset_name = launcher.launcher_asset_name(system, machine)
         release_url = (
             "https://github.com/UsualGothubGeek92735/AutoDesktopAi/releases/download/"
             f"{self.build_tag}/{asset_name}"
@@ -163,6 +175,27 @@ class LauncherUpdateTests(unittest.TestCase):
             self.assertEqual(executable.read_bytes(), b"new Linux executable")
             self.assertTrue(write.call_args_list[0].args[2] & 0o100)
 
+    @patch.object(launcher.platform, "system", return_value="Linux")
+    @patch.object(launcher.platform, "machine", return_value="aarch64")
+    def test_installs_raspberry_pi_release_update(self, _machine, _system):
+        with tempfile.TemporaryDirectory() as directory:
+            app_dir = Path(directory)
+            executable = app_dir / "ai-buddy"
+            release, payload = self.make_release(
+                "ai-buddy",
+                b"new Raspberry Pi executable",
+                system="Linux",
+                machine="aarch64",
+            )
+            with (
+                patch.object(launcher, "fetch_latest_release", return_value=release),
+                patch.object(launcher, "download_release_asset", return_value=payload),
+            ):
+                message = launcher.check_for_updates(app_dir, executable)
+
+            self.assertEqual(executable.read_bytes(), b"new Raspberry Pi executable")
+            self.assertIn(self.build_tag, message)
+
     @patch.object(launcher.platform, "system", return_value="Windows")
     def test_offline_update_check_still_launches_the_installed_app(self, _system):
         with tempfile.TemporaryDirectory() as directory:
@@ -185,6 +218,16 @@ class LauncherUpdateTests(unittest.TestCase):
 
 
 class BundleBuildInfoTests(unittest.TestCase):
+    def test_selects_supported_linux_arm64_bundle(self):
+        self.assertEqual(
+            bundle_launcher.platform_suffix("Linux", "aarch64"),
+            "linux-aarch64",
+        )
+
+    def test_rejects_unsupported_bundle_architecture(self):
+        with self.assertRaisesRegex(RuntimeError, "does not support Linux \\(armv7l\\)"):
+            bundle_launcher.platform_suffix("Linux", "armv7l")
+
     @patch.dict("os.environ", {"GITHUB_SHA": "0123456789abcdef0123456789abcdef01234567"})
     def test_build_tag_matches_the_release_commit_prefix(self):
         self.assertEqual(bundle_launcher.build_tag(), "build-0123456789ab")

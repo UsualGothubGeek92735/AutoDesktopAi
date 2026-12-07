@@ -89,12 +89,42 @@ jobs:
             dist/AI-Buddy-*.AppImage
             dist/AI-Buddy-launcher-linux-x86_64.zip
 
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            alsa-utils build-essential cmake curl file pkg-config \
+            libasound2-dev libayatana-appindicator3-dev libgl1-mesa-dev \
+            libgirepository1.0-dev libgtk-3-dev librsvg2-dev \
+            libx11-dev libxdo-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test and build Linux ARM64 app
+        run: |
+          python3 -m unittest discover -s tests
+          cargo test --release
+          cargo build --release
+      - name: Bundle Linux ARM64 launcher
+        run: python3 bundle_launcher.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-buddy-linux-aarch64
+          path: |
+            target/release/ai-buddy
+            dist/AI-Buddy-launcher-linux-aarch64.zip
+
   release:
     name: Publish tagged release
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: [windows, linux]
+    needs: [windows, linux, linux-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -123,5 +153,5 @@ jobs:
             gh release create "$tag" "${assets[@]}" \
               --target "$GITHUB_SHA" \
               --title "AutoDesktopAi $tag" \
-              --notes "Automated Windows and Linux builds for commit $GITHUB_SHA."
+              --notes "Automated Windows x86-64 and Linux x86-64/ARM64 builds for commit $GITHUB_SHA."
           fi

@@ -18,6 +18,11 @@ use std::{
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
+#[cfg(target_os = "linux")]
+use std::{
+    process::{Child, ChildStdout},
+    sync::Mutex,
+};
 
 use arboard::Clipboard;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -45,9 +50,13 @@ const SMALL_MODEL_NAME: &str = "qwen2.5:0.5b";
 const MEDIUM_MODEL_NAME: &str = "qwen2.5:1.5b";
 const LARGE_MODEL_NAME: &str = "qwen2.5:3b";
 const XLARGE_MODEL_NAME: &str = "qwen2.5:7b";
+const OLLAMA_NOT_INSTALLED_ERROR: &str =
+    "Ollama is not installed. Install it to continue with local AI.";
 static HARDWARE_LIMITS_ENABLED: AtomicBool = AtomicBool::new(true);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x00000010;
 #[cfg(windows)]
 const ES_CONTINUOUS: u32 = 0x80000000;
 #[cfg(windows)]
@@ -554,6 +563,7 @@ struct AppSettings {
     blocked_apps: Vec<String>,
     safe_mode: bool,
     keep_awake_while_display_off: bool,
+    wake_word_enabled: bool,
     #[serde(default)]
     enabled_plugins: Vec<String>,
 }
@@ -581,6 +591,7 @@ impl Default for AppSettings {
             blocked_apps: Vec::new(),
             safe_mode: false,
             keep_awake_while_display_off: false,
+            wake_word_enabled: true,
             enabled_plugins: Vec::new(),
         }
     }
@@ -593,11 +604,26 @@ enum VoiceEvent {
     PiperCatalog(Result<Vec<PiperVoice>, String>),
     PiperVoiceInstalled(Result<String, String>),
     PiperVoiceRemoved(Result<String, String>),
+    #[cfg(target_os = "linux")]
+    WakeListenerStarted(Result<Arc<Mutex<Child>>, String>),
+    #[cfg(target_os = "linux")]
+    WakeListenerReady,
+    #[cfg(target_os = "linux")]
+    WakePhraseDetected,
+    #[cfg(target_os = "linux")]
+    WakeRequestRecognized(String),
+    #[cfg(target_os = "linux")]
+    WakeRequestTimedOut,
+    #[cfg(target_os = "linux")]
+    WakeListenerControlError(String),
+    #[cfg(target_os = "linux")]
+    WakeListenerEnded(Result<(), String>),
 }
 
 enum LocalModelState {
     Checking,
     Pulling,
+    Installing,
     Ready,
     Failed(String),
 }
@@ -794,6 +820,27 @@ struct AiBuddyApp {
     piper_operation: Option<String>,
     piper_operation_message: Option<String>,
     listening: bool,
+    wake_listener_starting: bool,
+    wake_listener_active: bool,
+    #[cfg(target_os = "linux")]
+    wake_listener_name: Option<String>,
+    #[cfg(target_os = "linux")]
+    wake_listener_child: Option<Arc<Mutex<Child>>>,
+    #[cfg(target_os = "linux")]
+    wake_cancel_flag: Option<Arc<AtomicBool>>,
+    #[cfg(target_os = "linux")]
+    wake_stop_sent_flag: Option<Arc<AtomicBool>>,
+    #[cfg(target_os = "linux")]
+    wake_listener_error: Option<String>,
+    #[cfg(target_os = "linux")]
+    wake_retry_after: Option<Instant>,
+    wake_phrase_waiting_for_request: bool,
+    robot_active: bool,
+    robot_hide_at: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    coding_task_active: bool,
+    #[cfg(target_os = "linux")]
+    activity_overlay_dismissed: bool,
     speaking: bool,
     voice_sender: Sender<VoiceEvent>,
     voice_receiver: Receiver<VoiceEvent>,
@@ -803,6 +850,7 @@ struct AiBuddyApp {
     model_to_install: String,
     model_installing: Option<String>,
     model_error: Option<String>,
+    ollama_install_confirmation_open: bool,
     ollama_sender: Sender<OllamaEvent>,
     ollama_receiver: Receiver<OllamaEvent>,
 }
@@ -982,6 +1030,27 @@ impl AiBuddyApp {
             piper_operation: None,
             piper_operation_message: None,
             listening: false,
+            wake_listener_starting: false,
+            wake_listener_active: false,
+            #[cfg(target_os = "linux")]
+            wake_listener_name: None,
+            #[cfg(target_os = "linux")]
+            wake_listener_child: None,
+            #[cfg(target_os = "linux")]
+            wake_cancel_flag: None,
+            #[cfg(target_os = "linux")]
+            wake_stop_sent_flag: None,
+            #[cfg(target_os = "linux")]
+            wake_listener_error: None,
+            #[cfg(target_os = "linux")]
+            wake_retry_after: None,
+            wake_phrase_waiting_for_request: false,
+            robot_active: false,
+            robot_hide_at: None,
+            #[cfg(target_os = "linux")]
+            coding_task_active: false,
+            #[cfg(target_os = "linux")]
+            activity_overlay_dismissed: false,
             speaking: false,
             voice_sender,
             voice_receiver,
@@ -991,6 +1060,7 @@ impl AiBuddyApp {
             model_to_install: String::new(),
             model_installing: None,
             model_error: None,
+            ollama_install_confirmation_open: false,
             ollama_sender,
             ollama_receiver,
         };
@@ -1104,6 +1174,20 @@ impl AiBuddyApp {
         });
     }
 
+    fn start_ollama_install(&mut self, context: &egui::Context) {
+        self.ollama_install_confirmation_open = false;
+        self.local_model_state = LocalModelState::Installing;
+        let sender = self.ollama_sender.clone();
+        let repaint_context = context.clone();
+        let model = self.app_settings.model.clone();
+        thread::spawn(move || {
+            let result = launch_ollama_installer()
+                .and_then(|()| prepare_local_model(&model, &sender, &repaint_context));
+            let _ = sender.send(OllamaEvent::Finished(result));
+            repaint_context.request_repaint();
+        });
+    }
+
     fn refresh_local_models(&mut self, context: &egui::Context) {
         if self.models_refreshing || self.model_installing.is_some() {
             return;
@@ -1203,6 +1287,14 @@ impl AiBuddyApp {
             });
             return;
         }
+        let code_request = is_coding_task_prompt(&prompt);
+        #[cfg(target_os = "linux")]
+        {
+            self.coding_task_active = code_request;
+            self.activity_overlay_dismissed = false;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = code_request;
         if requests_os_install(&prompt) {
             self.os_setup_mode = true;
         }
@@ -1557,6 +1649,10 @@ impl AiBuddyApp {
             cancel_flag.store(false, Ordering::Release);
             self.plugin_running = Some(plugin_id.clone());
             self.plugin_status = Some(format!("Running {plugin_name} after approval…"));
+            #[cfg(target_os = "linux")]
+            {
+                self.activity_overlay_dismissed = false;
+            }
             let input = input.clone();
             thread::spawn(move || {
                 let result = run_plugin(&plugin, &input, &plugin_dir, cancel_flag)
@@ -2385,11 +2481,15 @@ impl AiBuddyApp {
         if self.listening || self.pending_request || self.pending_action.is_some() {
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.stop_wake_word_listener();
         self.listening = true;
         let sender = self.voice_sender.clone();
         let app_data_dir = self.app_data_dir();
         let repaint_context = context.clone();
         thread::spawn(move || {
+            #[cfg(target_os = "linux")]
+            thread::sleep(Duration::from_millis(350));
             let _ = sender.send(VoiceEvent::Recognized(recognize_speech(&app_data_dir)));
             repaint_context.request_repaint();
         });
@@ -2495,6 +2595,204 @@ impl AiBuddyApp {
             save_app_settings(&self.app_settings_path, &self.app_settings).err();
     }
 
+    #[cfg(target_os = "linux")]
+    fn start_wake_word_listener(&mut self, context: &egui::Context) {
+        if self.wake_listener_starting
+            || self.wake_listener_active
+            || self.wake_listener_child.is_some()
+            || self.pending_request
+            || self.pending_action.is_some()
+            || self.listening
+            || !matches!(&self.local_model_state, LocalModelState::Ready)
+            || !model_is_installed(&self.available_models, &self.app_settings.model)
+        {
+            return;
+        }
+        self.wake_listener_starting = true;
+        self.wake_listener_error = None;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let stop_sent_flag = Arc::new(AtomicBool::new(false));
+        self.wake_cancel_flag = Some(Arc::clone(&cancel_flag));
+        self.wake_stop_sent_flag = Some(Arc::clone(&stop_sent_flag));
+        let sender = self.voice_sender.clone();
+        let repaint_context = context.clone();
+        let app_data_dir = self.app_data_dir();
+        let assistant_name = normalized_assistant_name(&self.app_settings.assistant_name);
+        self.wake_listener_name = Some(assistant_name.clone());
+        thread::spawn(move || {
+            let result = speech::start_wake_listener(&app_data_dir, &assistant_name);
+            match result {
+                Ok(mut child) => {
+                    let Some(stdout) = child.stdout.take() else {
+                        let _ = child.kill();
+                        let _ = sender.send(VoiceEvent::WakeListenerStarted(Err(
+                            "The wake-word listener did not provide an event stream.".to_owned(),
+                        )));
+                        repaint_context.request_repaint();
+                        return;
+                    };
+                    let child = Arc::new(Mutex::new(child));
+                    if sender
+                        .send(VoiceEvent::WakeListenerStarted(Ok(Arc::clone(&child))))
+                        .is_err()
+                    {
+                        cancel_flag.store(true, Ordering::Release);
+                    }
+                    let monitor_child = Arc::clone(&child);
+                    let monitor_flag = Arc::clone(&cancel_flag);
+                    let monitor_stop_sent_flag = Arc::clone(&stop_sent_flag);
+                    let monitor_sender = sender.clone();
+                    thread::spawn(move || {
+                        while !monitor_flag.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        let stop_result = match monitor_child.lock() {
+                            Ok(_) if monitor_stop_sent_flag.load(Ordering::Acquire) => Ok(()),
+                            Ok(mut process) => match process.try_wait() {
+                                Ok(Some(_)) => {
+                                    monitor_stop_sent_flag.store(true, Ordering::Release);
+                                    Ok(())
+                                }
+                                Ok(None) => request_wake_listener_stop(&mut process).map(|()| {
+                                    monitor_stop_sent_flag.store(true, Ordering::Release);
+                                }),
+                                Err(error) => Err(format!(
+                                    "Could not check the wake-word listener process: {error}"
+                                )),
+                            },
+                            Err(_) => {
+                                Err("The wake-listener process lock was poisoned.".to_owned())
+                            }
+                        };
+                        if let Err(error) = stop_result {
+                            let _ =
+                                monitor_sender.send(VoiceEvent::WakeListenerControlError(error));
+                        }
+                    });
+                    let reader_sender = sender.clone();
+                    let reader_context = repaint_context.clone();
+                    let reader_flag = Arc::clone(&cancel_flag);
+                    thread::spawn(move || {
+                        let output_result = read_wake_listener_output(stdout, &reader_sender);
+                        reader_flag.store(true, Ordering::Release);
+                        let process_result = match child.lock() {
+                            Ok(mut process) => process
+                                .wait()
+                                .map_err(|error| {
+                                    format!("Could not stop the wake-word listener: {error}")
+                                })
+                                .and_then(|status| {
+                                    if status.success() {
+                                        Ok(())
+                                    } else {
+                                        Err(format!(
+                                            "Wake-word listener exited with status {status}."
+                                        ))
+                                    }
+                                }),
+                            Err(_) => {
+                                Err("The wake-listener process lock was poisoned.".to_owned())
+                            }
+                        };
+                        let result = match (output_result, process_result) {
+                            (Ok(()), Ok(())) => Ok(()),
+                            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                            (Err(error), Err(process_error)) => {
+                                Err(format!("{error} {process_error}"))
+                            }
+                        };
+                        let _ = reader_sender.send(VoiceEvent::WakeListenerEnded(result));
+                        reader_context.request_repaint();
+                    });
+                    repaint_context.request_repaint();
+                }
+                Err(error) => {
+                    let _ = sender.send(VoiceEvent::WakeListenerStarted(Err(error)));
+                    repaint_context.request_repaint();
+                }
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stop_wake_word_listener(&mut self) {
+        if let Some(cancel_flag) = &self.wake_cancel_flag {
+            cancel_flag.store(true, Ordering::Release);
+        }
+        if let (Some(child), Some(stop_sent_flag)) =
+            (&self.wake_listener_child, &self.wake_stop_sent_flag)
+        {
+            match child.lock() {
+                Ok(mut process) if !stop_sent_flag.load(Ordering::Acquire) => {
+                    let stop_result = match process.try_wait() {
+                        Ok(Some(_)) => Ok(()),
+                        Ok(None) => request_wake_listener_stop(&mut process),
+                        Err(error) => Err(format!(
+                            "Could not check the wake-word listener process: {error}"
+                        )),
+                    };
+                    match stop_result {
+                        Ok(()) => stop_sent_flag.store(true, Ordering::Release),
+                        Err(error) => self.wake_listener_error = Some(error),
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.wake_listener_error =
+                        Some("The wake-listener process lock was poisoned.".to_owned());
+                }
+            }
+        }
+        self.wake_listener_active = false;
+        self.wake_phrase_waiting_for_request = false;
+        self.robot_active = false;
+        self.robot_hide_at = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn maintain_wake_word_listener(&mut self, context: &egui::Context) {
+        if !self.app_settings.wake_word_enabled {
+            if self.wake_listener_active || self.wake_listener_starting {
+                self.stop_wake_word_listener();
+            }
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let assistant_name = normalized_assistant_name(&self.app_settings.assistant_name);
+        if (self.wake_listener_active || self.wake_listener_starting)
+            && self.wake_listener_name.as_deref() != Some(assistant_name.as_str())
+        {
+            self.stop_wake_word_listener();
+        }
+        let retry_ready = self
+            .wake_retry_after
+            .is_none_or(|retry_after| Instant::now() >= retry_after);
+        if retry_ready {
+            self.start_wake_word_listener(context);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_wake_command(&mut self, text: String, context: &egui::Context) {
+        self.wake_phrase_waiting_for_request = false;
+        self.robot_active = true;
+        self.robot_hide_at = None;
+        if text.trim().is_empty() {
+            return;
+        }
+        self.prompt = text;
+        if matches!(&self.local_model_state, LocalModelState::Ready)
+            && model_is_installed(&self.available_models, &self.app_settings.model)
+        {
+            self.send_prompt(context);
+        } else {
+            self.conversation.push(ChatLine {
+                speaker: "AI Buddy",
+                text: "I heard your request, but the local AI model is not ready yet. Your request is in the message box.".to_owned(),
+            });
+        }
+    }
+
     fn handle_voice_events(&mut self, context: &egui::Context) {
         while let Ok(event) = self.voice_receiver.try_recv() {
             match event {
@@ -2589,6 +2887,88 @@ impl AiBuddyApp {
                         }
                     }
                 }
+                #[cfg(target_os = "linux")]
+                VoiceEvent::WakeListenerStarted(result) => match result {
+                    Ok(child) => {
+                        self.wake_listener_child = Some(child);
+                        self.wake_listener_error = None;
+                        self.wake_retry_after = None;
+                        if !self.app_settings.wake_word_enabled {
+                            self.stop_wake_word_listener();
+                        }
+                    }
+                    Err(error) => {
+                        self.wake_listener_starting = false;
+                        self.wake_listener_active = false;
+                        self.wake_listener_name = None;
+                        self.wake_cancel_flag = None;
+                        self.wake_stop_sent_flag = None;
+                        self.wake_listener_error = Some(error);
+                        self.wake_retry_after = Some(Instant::now() + Duration::from_secs(30));
+                    }
+                },
+                #[cfg(target_os = "linux")]
+                VoiceEvent::WakeListenerReady => {
+                    self.wake_listener_starting = false;
+                    self.wake_listener_active = self.app_settings.wake_word_enabled;
+                    if !self.app_settings.wake_word_enabled {
+                        self.stop_wake_word_listener();
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                VoiceEvent::WakePhraseDetected => {
+                    if self.app_settings.wake_word_enabled {
+                        self.robot_active = true;
+                        self.robot_hide_at = None;
+                        self.wake_phrase_waiting_for_request = true;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                VoiceEvent::WakeRequestRecognized(text) => {
+                    if self.app_settings.wake_word_enabled {
+                        self.start_wake_command(text, context);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                VoiceEvent::WakeRequestTimedOut => {
+                    self.wake_phrase_waiting_for_request = false;
+                    self.robot_active = false;
+                    self.robot_hide_at = None;
+                }
+                #[cfg(target_os = "linux")]
+                VoiceEvent::WakeListenerControlError(error) => {
+                    if self.app_settings.wake_word_enabled {
+                        self.wake_listener_error = Some(error);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                VoiceEvent::WakeListenerEnded(result) => {
+                    self.wake_listener_active = false;
+                    self.wake_listener_starting = false;
+                    if self.wake_phrase_waiting_for_request {
+                        self.wake_phrase_waiting_for_request = false;
+                        self.robot_active = false;
+                        self.robot_hide_at = None;
+                    }
+                    self.wake_listener_name = None;
+                    self.wake_listener_child = None;
+                    self.wake_cancel_flag = None;
+                    self.wake_stop_sent_flag = None;
+                    match result {
+                        Ok(()) => {
+                            self.wake_listener_error = None;
+                            self.wake_retry_after =
+                                Some(Instant::now() + Duration::from_millis(250));
+                        }
+                        Err(error) if self.app_settings.wake_word_enabled => {
+                            self.wake_listener_error = Some(error);
+                            self.wake_retry_after = Some(Instant::now() + Duration::from_secs(30));
+                        }
+                        Err(_) => {
+                            self.wake_listener_error = None;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2653,6 +3033,22 @@ impl eframe::App for AiBuddyApp {
         self.handle_chat_results(context);
         self.handle_voice_events(context);
         self.handle_ollama_events();
+        if self.robot_active
+            && !self.wake_phrase_waiting_for_request
+            && !self.pending_request
+            && self.pending_action.is_none()
+            && !self.listening
+        {
+            let hide_at = self
+                .robot_hide_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_secs(8));
+            if Instant::now() >= *hide_at {
+                self.robot_active = false;
+                self.robot_hide_at = None;
+            }
+        } else {
+            self.robot_hide_at = None;
+        }
 
         if context.input(|input| input.viewport().close_requested()) && !self.allow_close {
             if self.tray_icon.is_some() {
@@ -2704,6 +3100,9 @@ impl eframe::App for AiBuddyApp {
                                     "Downloading AI model",
                                     egui::Color32::from_rgb(255, 194, 82),
                                 ),
+                                LocalModelState::Installing => {
+                                    ("Installing Ollama", egui::Color32::from_rgb(255, 194, 82))
+                                }
                                 LocalModelState::Failed(_) => {
                                     ("Model unavailable", egui::Color32::from_rgb(255, 120, 110))
                                 }
@@ -2714,6 +3113,14 @@ impl eframe::App for AiBuddyApp {
                                 LocalModelState::Ready if self.listening => {
                                     ("Listening", egui::Color32::from_rgb(255, 194, 105))
                                 }
+                                LocalModelState::Ready if self.wake_listener_active => (
+                                    "Mic on · listening for wake phrase",
+                                    egui::Color32::from_rgb(255, 194, 105),
+                                ),
+                                LocalModelState::Ready if self.wake_listener_starting => (
+                                    "Preparing local wake-word listener",
+                                    egui::Color32::from_rgb(255, 194, 105),
+                                ),
                                 LocalModelState::Ready
                                     if self.ai_cursor_active && self.pending_action.is_some() =>
                                 {
@@ -2935,6 +3342,7 @@ impl eframe::App for AiBuddyApp {
             });
 
         let mut retry_setup = false;
+        let mut request_ollama_install = false;
         let mut selected_follow_up = None;
         let mut toggle_approach_summary = false;
         egui::CentralPanel::default()
@@ -2983,6 +3391,19 @@ impl eframe::App for AiBuddyApp {
                             });
                         ui.add_space(10.0);
                     }
+                    LocalModelState::Installing => {
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(38, 44, 52))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new());
+                                    ui.label("Waiting for the Ollama installer to finish…");
+                                });
+                            });
+                        ui.add_space(10.0);
+                    }
                     LocalModelState::Failed(error) => {
                         egui::Frame::new()
                             .fill(egui::Color32::from_rgb(37, 22, 20))
@@ -2995,6 +3416,14 @@ impl eframe::App for AiBuddyApp {
                             .show(ui, |ui| {
                                 ui.label(egui::RichText::new("Local model setup failed").strong());
                                 ui.label(error);
+                                if error == OLLAMA_NOT_INSTALLED_ERROR {
+                                    ui.label(
+                                        "AI Buddy can launch Ollama's official installer after you confirm.",
+                                    );
+                                    if ui.button("Install Ollama").clicked() {
+                                        request_ollama_install = true;
+                                    }
+                                }
                                 if ui.button("Retry setup").clicked() {
                                     retry_setup = true;
                                 }
@@ -3073,6 +3502,43 @@ impl eframe::App for AiBuddyApp {
         if retry_setup {
             self.start_local_model_setup(context);
         }
+        if request_ollama_install {
+            self.ollama_install_confirmation_open = true;
+        }
+
+        if self.ollama_install_confirmation_open {
+            let mut confirm_install = false;
+            let mut cancel_install = false;
+            egui::Window::new("Install Ollama?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(context, |ui| {
+                    ui.label("AI Buddy will launch the official Ollama installer.");
+                    #[cfg(target_os = "linux")]
+                    ui.label(
+                        "On Linux, this installs system-wide, may request sudo, configures a system service, and can install GPU support.",
+                    );
+                    #[cfg(windows)]
+                    ui.label(
+                        "On Windows, this uses Windows Package Manager to install Ollama.",
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Install Ollama").clicked() {
+                            confirm_install = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_install = true;
+                        }
+                    });
+                });
+            if confirm_install {
+                self.start_ollama_install(context);
+            } else if cancel_install {
+                self.ollama_install_confirmation_open = false;
+            }
+        }
 
         if self.startup_screen_open {
             let mut continue_to_app = false;
@@ -3114,6 +3580,7 @@ impl eframe::App for AiBuddyApp {
                                         LocalModelState::Pulling => {
                                             "Preparing your local model…"
                                         }
+                                        LocalModelState::Installing => "Installing Ollama…",
                                         LocalModelState::Ready => "Local AI is ready.",
                                         LocalModelState::Failed(_) => {
                                             "Model setup needs attention."
@@ -3185,6 +3652,7 @@ impl eframe::App for AiBuddyApp {
                                 ui.label(match &self.local_model_state {
                                     LocalModelState::Checking => "Checking the recommended local model…",
                                     LocalModelState::Pulling => "Downloading the recommended model…",
+                                    LocalModelState::Installing => "Installing Ollama…",
                                     LocalModelState::Ready => "Local AI is ready.",
                                     LocalModelState::Failed(_) => "Model setup needs attention.",
                                 });
@@ -3803,6 +4271,31 @@ impl eframe::App for AiBuddyApp {
                             ui.label("Windows voices and downloaded Piper voices work offline.");
                             #[cfg(target_os = "linux")]
                             ui.label("espeak-ng and downloaded Piper voices work offline.");
+                            #[cfg(target_os = "linux")]
+                            {
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.app_settings.wake_word_enabled,
+                                        format!(
+                                            "Listen for “Hey {}” while AI Buddy is running",
+                                            normalized_assistant_name(
+                                                &self.app_settings.assistant_name
+                                            )
+                                        ),
+                                    )
+                                    .changed();
+                                ui.label(
+                                    "Wake detection runs locally with Vosk. The microphone stays active while enabled; after the wake phrase, say one request within 15 seconds. The floating robot shows when wake listening is active.",
+                                );
+                                if let Some(error) = &self.wake_listener_error {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 100, 100),
+                                        error,
+                                    );
+                                }
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            ui.label("Wake-word listening and the floating robot are currently Linux-only.");
                             let speak_replies_changed = ui
                                 .checkbox(
                                     &mut self.app_settings.speak_replies,
@@ -4454,10 +4947,292 @@ impl eframe::App for AiBuddyApp {
             show_desktop_cursor_overlay(context);
             context.request_repaint_after(Duration::from_millis(50));
         }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.maintain_wake_word_listener(context);
+            let coding_activity = self.plugin_running.is_some()
+                || (self.coding_task_active
+                    && (self.pending_request
+                        || self.pending_action.is_some()
+                        || self.desktop_task_active));
+            if !coding_activity {
+                self.activity_overlay_dismissed = false;
+            }
+            if self.app_settings.wake_word_enabled
+                || (coding_activity && !self.activity_overlay_dismissed)
+            {
+                let state = if coding_activity {
+                    if self.plugin_running.is_some() {
+                        "Running an approved local script"
+                    } else if self.pending_action.is_some() {
+                        "Code is ready · approval needed"
+                    } else {
+                        "Writing code"
+                    }
+                } else if self.wake_phrase_waiting_for_request {
+                    "Wake phrase heard · say your request"
+                } else if self.pending_request {
+                    "Thinking"
+                } else if self.wake_listener_starting {
+                    "Preparing local voice recognition"
+                } else if self.wake_listener_active {
+                    "Mic on · listening locally"
+                } else if !matches!(&self.local_model_state, LocalModelState::Ready) {
+                    "Waiting for local AI model"
+                } else if self.wake_listener_error.is_some() {
+                    "Wake listener needs attention"
+                } else {
+                    "Wake phrase listener paused"
+                };
+                if show_assistant_activity_overlay(
+                    context,
+                    &self.app_settings.assistant_name,
+                    state,
+                    if !self.app_settings.wake_word_enabled {
+                        None
+                    } else if self.wake_listener_active {
+                        Some("MIC ON")
+                    } else if self.wake_listener_starting {
+                        Some("MIC STARTING")
+                    } else {
+                        Some("MIC OFF")
+                    },
+                    coding_activity,
+                    self.app_settings.wake_word_enabled,
+                    coding_activity || self.robot_active || self.wake_phrase_waiting_for_request,
+                ) {
+                    if self.app_settings.wake_word_enabled {
+                        self.app_settings.wake_word_enabled = false;
+                        self.save_app_settings();
+                        self.stop_wake_word_listener();
+                    }
+                    if coding_activity {
+                        self.activity_overlay_dismissed = true;
+                    }
+                }
+                context.request_repaint_after(Duration::from_millis(100));
+            }
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+fn is_coding_task_prompt(prompt: &str) -> bool {
+    let prompt = prompt.to_ascii_lowercase();
+    let tokens = prompt
+        .split(|character: char| {
+            !character.is_ascii_alphanumeric() && !matches!(character, '+' | '#')
+        })
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    [
+        "code",
+        "coding",
+        "program",
+        "programming",
+        "script",
+        "scripts",
+        "debug",
+        "debugging",
+        "function",
+        "functions",
+        "compile",
+        "website",
+        "webpage",
+        "webapp",
+        "sql",
+        "python",
+        "rust",
+        "javascript",
+        "typescript",
+        "html",
+        "css",
+        "java",
+        "swift",
+        "kotlin",
+        "ruby",
+        "php",
+        "golang",
+        "c++",
+        "c#",
+    ]
+    .iter()
+    .any(|keyword| tokens.contains(keyword))
+        || [
+            "source code",
+            "write a function",
+            "build an app",
+            "build a website",
+            "build a web app",
+            "create an app",
+            "create a website",
+            "make an app",
+            "make a website",
+            "run code",
+            "execute code",
+        ]
+        .iter()
+        .any(|phrase| prompt.contains(phrase))
+}
+
+#[cfg(target_os = "linux")]
+fn show_assistant_activity_overlay(
+    context: &egui::Context,
+    assistant_name: &str,
+    state: &str,
+    microphone_status: Option<&str>,
+    coding_activity: bool,
+    wake_listening_enabled: bool,
+    expanded: bool,
+) -> bool {
+    let mut dismiss_overlay = false;
+    let viewport = egui::ViewportId::from_hash_of("ai_buddy_assistant_activity");
+    let builder = egui::ViewportBuilder::default()
+        .with_title("AI Buddy")
+        .with_position([30.0, 76.0])
+        .with_inner_size(if coding_activity {
+            [360.0, 196.0]
+        } else if expanded {
+            [280.0, 205.0]
+        } else {
+            [250.0, 106.0]
+        })
+        .with_resizable(false)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_active(false);
+    context.show_viewport_immediate(viewport, builder, |activity_context, _| {
+        if activity_context.input(|input| input.viewport().close_requested()) {
+            dismiss_overlay = true;
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(28, 35, 42))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgb(77, 117, 111),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(activity_context, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(assistant_name)
+                            .strong()
+                            .color(egui::Color32::from_rgb(226, 233, 241)),
+                    );
+                    if let Some(microphone_status) = microphone_status {
+                        ui.label(
+                            egui::RichText::new(microphone_status)
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(255, 194, 105)),
+                        );
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if coding_activity {
+                        draw_code_typing(ui);
+                    } else {
+                        draw_wake_robot(ui, expanded);
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(state).strong());
+                        if coding_activity {
+                            let activity_hint = if state == "Running an approved local script" {
+                                "Running a user-approved local script"
+                            } else if state == "Code is ready · approval needed" {
+                                "Review the proposed action in AI Buddy"
+                            } else {
+                                "AI Buddy is typing locally"
+                            };
+                            ui.label(
+                                egui::RichText::new(activity_hint)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(166, 177, 190)),
+                            );
+                        } else if expanded {
+                            ui.label(
+                                egui::RichText::new("Say one request after the wake phrase.")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(166, 177, 190)),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Local wake-word listening")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(166, 177, 190)),
+                            );
+                        }
+                    });
+                });
+                if wake_listening_enabled {
+                    if ui.small_button("Turn off wake listening").clicked() {
+                        dismiss_overlay = true;
+                    }
+                } else if coding_activity && ui.small_button("Hide animation").clicked() {
+                    dismiss_overlay = true;
+                }
+            });
+        activity_context.request_repaint_after(Duration::from_millis(100));
+    });
+    dismiss_overlay
+}
+
+#[cfg(target_os = "linux")]
+fn draw_code_typing(ui: &mut egui::Ui) {
+    const CODE: &str = "fn main() {\n    let task = code();\n    run(task);\n}";
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(112.0, 70.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(6),
+        egui::Color32::from_rgb(13, 23, 29),
+    );
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(6),
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(67, 117, 108)),
+        egui::StrokeKind::Inside,
+    );
+    let cycle_length = CODE.len() + 10;
+    let phase = (ui.ctx().input(|input| input.time) * 12.0) as usize % cycle_length;
+    let visible_length = phase.min(CODE.len());
+    let visible_code = &CODE[..visible_length];
+    let line_height = 13.0;
+    let mut remaining = visible_length;
+    for (line_index, line) in CODE.lines().enumerate() {
+        let visible_line = remaining.min(line.len());
+        painter.text(
+            rect.left_top() + egui::vec2(6.0, 6.0 + line_index as f32 * line_height),
+            egui::Align2::LEFT_TOP,
+            &line[..visible_line],
+            egui::FontId::monospace(8.5),
+            egui::Color32::from_rgb(137, 222, 169),
+        );
+        remaining = remaining.saturating_sub(line.len() + 1);
+    }
+    let current_line = visible_code.matches('\n').count();
+    let current_column = visible_code.rsplit('\n').next().map_or(0, str::len);
+    if phase % 2 == 0 {
+        painter.text(
+            rect.left_top()
+                + egui::vec2(
+                    6.0 + current_column as f32 * 5.2,
+                    6.0 + current_line as f32 * line_height,
+                ),
+            egui::Align2::LEFT_TOP,
+            "|",
+            egui::FontId::monospace(8.5),
+            egui::Color32::from_rgb(255, 194, 105),
+        );
     }
 }
 
@@ -5382,11 +6157,81 @@ fn partial_json_string_field(json_prefix: &str, field: &str) -> Option<String> {
 
 impl Drop for AiBuddyApp {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.stop_wake_word_listener();
         if self.keep_awake_active
             && let Err(error) = set_system_sleep_prevention(false)
         {
             eprintln!("Could not release the keep-awake power request: {error}");
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn request_wake_listener_stop(child: &mut Child) -> Result<(), String> {
+    let Some(stdin) = child.stdin.as_mut() else {
+        return Ok(());
+    };
+    stdin
+        .write_all(b"stop\n")
+        .and_then(|()| stdin.flush())
+        .map_err(|error| format!("Could not stop microphone listening: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn read_wake_listener_output(
+    stdout: ChildStdout,
+    sender: &Sender<VoiceEvent>,
+) -> Result<(), String> {
+    let mut ready = false;
+    let mut stopped = false;
+    for line in BufReader::new(stdout).lines() {
+        let line = line.map_err(|error| format!("Could not read wake-listener output: {error}"))?;
+        let value: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|error| format!("Wake listener returned invalid event data: {error}"))?;
+        match value.get("event").and_then(serde_json::Value::as_str) {
+            Some("ready") => {
+                ready = true;
+                sender
+                    .send(VoiceEvent::WakeListenerReady)
+                    .map_err(|_| "The wake-listener event receiver has closed.".to_owned())?;
+            }
+            Some("wake") => sender
+                .send(VoiceEvent::WakePhraseDetected)
+                .map_err(|_| "The wake-listener event receiver has closed.".to_owned())?,
+            Some("recognized") => {
+                let text = value
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(|| {
+                        "Wake listener returned an empty recognized request.".to_owned()
+                    })?;
+                sender
+                    .send(VoiceEvent::WakeRequestRecognized(text.to_owned()))
+                    .map_err(|_| "The wake-listener event receiver has closed.".to_owned())?;
+            }
+            Some("timeout") => sender
+                .send(VoiceEvent::WakeRequestTimedOut)
+                .map_err(|_| "The wake-listener event receiver has closed.".to_owned())?,
+            Some("stopped") => stopped = true,
+            Some("error") => {
+                let message = value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("The wake-word listener reported an unspecified error.");
+                return Err(message.to_owned());
+            }
+            Some(event) => {
+                return Err(format!("Wake listener returned unknown event {event:?}."));
+            }
+            None => return Err("Wake listener returned an event without a type.".to_owned()),
+        }
+    }
+    if stopped || ready {
+        Ok(())
+    } else {
+        Err("Wake-word listener stopped before becoming ready.".to_owned())
     }
 }
 
@@ -5716,6 +6561,60 @@ fn normalize_app_settings(settings: &mut AppSettings) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn draw_wake_robot(ui: &mut egui::Ui, animated: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(66.0, 70.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    let pulse = if animated {
+        (ui.ctx().input(|input| input.time) * 4.0).sin().abs()
+    } else {
+        0.0
+    };
+    let glow = egui::Color32::from_rgba_unmultiplied(103, 220, 184, 70 + (pulse * 70.0) as u8);
+    painter.circle_filled(center, 30.0, glow);
+    painter.line_segment(
+        [
+            center + egui::vec2(0.0, -23.0),
+            center + egui::vec2(0.0, -14.0),
+        ],
+        egui::Stroke::new(2.0, egui::Color32::from_rgb(124, 222, 202)),
+    );
+    painter.circle_filled(
+        center + egui::vec2(0.0, -25.0),
+        3.0,
+        egui::Color32::from_rgb(255, 194, 105),
+    );
+    let head = egui::Rect::from_center_size(center + egui::vec2(0.0, -5.0), egui::vec2(40.0, 31.0));
+    painter.rect_filled(
+        head,
+        egui::CornerRadius::same(9),
+        egui::Color32::from_rgb(103, 220, 184),
+    );
+    painter.circle_filled(
+        center + egui::vec2(-9.0, -7.0),
+        3.2,
+        egui::Color32::from_rgb(20, 33, 38),
+    );
+    painter.circle_filled(
+        center + egui::vec2(9.0, -7.0),
+        3.2,
+        egui::Color32::from_rgb(20, 33, 38),
+    );
+    painter.line_segment(
+        [
+            center + egui::vec2(-6.0, 3.0),
+            center + egui::vec2(6.0, 3.0),
+        ],
+        egui::Stroke::new(2.0, egui::Color32::from_rgb(20, 33, 38)),
+    );
+    painter.rect_filled(
+        egui::Rect::from_center_size(center + egui::vec2(0.0, 23.0), egui::vec2(29.0, 12.0)),
+        egui::CornerRadius::same(5),
+        egui::Color32::from_rgb(78, 151, 141),
+    );
+}
+
 #[cfg(windows)]
 fn set_system_sleep_prevention(enabled: bool) -> Result<(), String> {
     let flags = if enabled {
@@ -5775,11 +6674,17 @@ fn ensure_ollama_server() -> Result<(), String> {
         return Ok(());
     }
 
-    let mut command = Command::new("ollama");
+    let executable =
+        ollama_executable_path().ok_or_else(|| OLLAMA_NOT_INSTALLED_ERROR.to_owned())?;
+    let mut command = Command::new(executable);
     command.arg("serve");
     hide_console_window(&mut command);
     command.spawn().map_err(|error| {
-        format!("Could not start Ollama. Install Ollama and try again: {error}")
+        if error.kind() == std::io::ErrorKind::NotFound {
+            OLLAMA_NOT_INSTALLED_ERROR.to_owned()
+        } else {
+            format!("Could not start Ollama: {error}")
+        }
     })?;
 
     for _ in 0..30 {
@@ -5880,7 +6785,9 @@ fn preferred_installed_model(
 
 fn pull_local_model(requested: &str) -> Result<(), String> {
     let model = validate_model_tag(requested)?;
-    let mut command = Command::new("ollama");
+    let executable =
+        ollama_executable_path().ok_or_else(|| OLLAMA_NOT_INSTALLED_ERROR.to_owned())?;
+    let mut command = Command::new(executable);
     command.args(["pull", &model]);
     hide_console_window(&mut command);
     let output = command
@@ -5905,6 +6812,161 @@ fn pull_local_model(requested: &str) -> Result<(), String> {
             details
         })
     }
+}
+
+fn ollama_executable_path() -> Option<PathBuf> {
+    let executable_name = if cfg!(windows) {
+        "ollama.exe"
+    } else {
+        "ollama"
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&paths) {
+            let candidate = directory.join(executable_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local_app_data)
+            .join("Programs")
+            .join("Ollama")
+            .join(executable_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+fn launch_ollama_installer() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("winget");
+        command.args([
+            "install",
+            "--exact",
+            "--id",
+            "Ollama.Ollama",
+            "--source",
+            "winget",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+        ]);
+        command.creation_flags(CREATE_NEW_CONSOLE);
+        let status = command.status().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                let _ = open_with_default("https://ollama.com/download/windows");
+                "Windows Package Manager (winget) was not found. The official Ollama download page has been opened.".to_owned()
+            } else {
+                format!("Could not start the Ollama installer: {error}")
+            }
+        })?;
+        if status.success() {
+            return wait_for_ollama_install();
+        }
+        return Err(format!("The Ollama installer exited with {status}."));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        const INSTALL_COMMAND: &str = "installer=; finish() { result=$?; [ -z \"$installer\" ] || rm -f \"$installer\"; printf '%s\\n' \"$result\" > \"$AI_BUDDY_OLLAMA_INSTALL_STATUS\"; }; trap finish EXIT; set -eu; printf '%s\\n' 'AI Buddy will download and run the official Ollama Linux installer.' 'It installs system-wide, may ask for sudo, configures a system service, and can install GPU support.'; printf '%s' 'Type INSTALL to continue: '; read -r answer; [ \"$answer\" = INSTALL ] || exit 1; installer=\"$(mktemp)\"; curl --fail --show-error --location --proto '=https' --tlsv1.2 --output \"$installer\" https://ollama.com/install.sh; sh \"$installer\"";
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| format!("Could not create an installer status file: {error}"))?
+            .as_nanos();
+        let temporary_directory = std::env::temp_dir().join(format!(
+            "ai-buddy-ollama-install-{}-{timestamp}",
+            std::process::id()
+        ));
+        fs::create_dir(&temporary_directory)
+            .map_err(|error| format!("Could not create an installer status directory: {error}"))?;
+        let status_file = temporary_directory.join("status");
+        let mut command = Command::new("x-terminal-emulator");
+        command.args(["-e", "sh", "-c", INSTALL_COMMAND, "ai-buddy-ollama-install"]);
+        command.env("AI_BUDDY_OLLAMA_INSTALL_STATUS", &status_file);
+        if let Err(error) = command.spawn() {
+            let _ = fs::remove_dir(&temporary_directory);
+            if error.kind() == std::io::ErrorKind::NotFound {
+                let _ = open_with_default("https://ollama.com/download/linux");
+                return Err("No Linux terminal emulator was found. The official Ollama setup page has been opened.".to_owned());
+            }
+            return Err(format!(
+                "Could not open a terminal for the Ollama installer: {error}"
+            ));
+        }
+        return wait_for_linux_ollama_installer(&temporary_directory, &status_file);
+    }
+
+    #[allow(unreachable_code)]
+    Err("Ollama installation is not supported on this platform.".to_owned())
+}
+
+#[cfg(windows)]
+fn wait_for_ollama_install() -> Result<(), String> {
+    for _ in 0..600 {
+        if ollama_executable_path().is_some() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Err(
+        "Ollama was not detected after the installer finished. Check its output, then retry setup."
+            .to_owned(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_linux_ollama_installer(
+    temporary_directory: &Path,
+    status_file: &Path,
+) -> Result<(), String> {
+    for _ in 0..1800 {
+        if status_file.is_file() {
+            let status = fs::read_to_string(status_file)
+                .map_err(|error| format!("Could not read the Ollama installer result: {error}"))?;
+            if status.trim().is_empty() {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            fs::remove_file(status_file).map_err(|error| {
+                format!("Could not clean up the Ollama installer result: {error}")
+            })?;
+            fs::remove_dir(temporary_directory).map_err(|error| {
+                format!("Could not clean up the Ollama installer status directory: {error}")
+            })?;
+            if status.trim() == "0" {
+                return wait_for_ollama_install();
+            }
+            return Err(format!(
+                "The Ollama installer exited with status {}. Check the terminal output and try again.",
+                status.trim()
+            ));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Err(
+        "The Ollama installer did not finish within fifteen minutes. Check its terminal window."
+            .to_owned(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_ollama_install() -> Result<(), String> {
+    for _ in 0..600 {
+        if ollama_executable_path().is_some() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Err(
+        "Ollama was not detected after the installer finished. Check its output, then retry setup."
+            .to_owned(),
+    )
 }
 
 fn hide_console_window(command: &mut Command) {
@@ -8117,6 +9179,7 @@ mod tests {
         assert!(default_voice.blocked_workspace_folders.is_empty());
         assert!(!default_voice.safe_mode);
         assert!(!default_voice.keep_awake_while_display_off);
+        assert!(default_voice.wake_word_enabled);
         let mut legacy_voice: AppSettings =
             serde_json::from_str(r#"{"speak_replies":true}"#).unwrap();
         normalize_app_settings(&mut legacy_voice);
@@ -8126,6 +9189,16 @@ mod tests {
                 .unwrap();
         normalize_app_settings(&mut configured_voice);
         assert!(configured_voice.speak_replies);
+    }
+
+    #[test]
+    fn coding_task_detection_matches_development_requests_only() {
+        assert!(is_coding_task_prompt(
+            "Write a Python function to sort a list."
+        ));
+        assert!(is_coding_task_prompt("Debug this Rust program."));
+        assert!(is_coding_task_prompt("Build a website for my project."));
+        assert!(!is_coding_task_prompt("What is the weather today?"));
     }
 
     #[cfg(windows)]

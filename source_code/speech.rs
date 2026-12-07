@@ -1,7 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, Command, Output, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -136,6 +136,70 @@ pub fn recognize(app_data_dir: &Path) -> Result<String, String> {
         )),
         (Ok(_), Err(error)) => Err(error),
     }
+}
+
+pub fn start_wake_listener(app_data_dir: &Path, assistant_name: &str) -> Result<Child, String> {
+    let mut command = if std::env::var_os("APPIMAGE").is_some() {
+        let app_dir = std::env::var_os("APPDIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| "The running AppImage did not provide its runtime folder.".to_owned())?;
+        let model = app_dir
+            .join("usr")
+            .join("share")
+            .join("ai-buddy")
+            .join("speech-models")
+            .join(MODEL_NAME);
+        let helper = app_dir
+            .join("usr")
+            .join("lib")
+            .join("ai-buddy")
+            .join("speech-helper")
+            .join("speech-recognizer");
+        let arecord = app_dir.join("usr").join("bin").join("arecord");
+        if !helper.is_file() || !model_is_valid(&model) || !arecord.is_file() {
+            return Err(
+                "The AppImage is missing its bundled wake-word speech files. Re-download the complete AppImage."
+                    .to_owned(),
+            );
+        }
+        let mut command = Command::new(helper);
+        command
+            .arg("--model")
+            .arg(&model)
+            .arg("--arecord")
+            .arg(&arecord);
+        command
+    } else {
+        fs::create_dir_all(app_data_dir)
+            .map_err(|error| format!("Could not create the speech data folder: {error}"))?;
+        let runtime_dir = app_data_dir.join("speech-runtime");
+        let runtime_python = runtime_python(&runtime_dir);
+        if !runtime_python.is_file() || !vosk_is_installed(&runtime_python) {
+            install_runtime(&runtime_dir, &runtime_python)?;
+        }
+        let model = app_data_dir.join("speech-models").join(MODEL_NAME);
+        ensure_model(app_data_dir, &runtime_python, &model)?;
+        let arecord =
+            PathBuf::from(std::env::var_os("AI_BUDDY_ARECORD").unwrap_or_else(|| "arecord".into()));
+        let mut command = Command::new(runtime_python);
+        command
+            .arg("-c")
+            .arg(include_str!("../packaging/linux/speech_recognizer.py"))
+            .arg("--model")
+            .arg(&model)
+            .arg("--arecord")
+            .arg(&arecord);
+        command
+    };
+
+    command
+        .arg("--wake-name")
+        .arg(assistant_name)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Could not start local wake-word listening: {error}"))
 }
 
 fn recognize_with_bundled_runtime(

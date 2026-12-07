@@ -32,24 +32,29 @@ MAX_RELEASE_BINARY_BYTES = 512 * 1024 * 1024
 BUILD_TAG_PATTERN = re.compile(r"build-[0-9a-f]{12}\Z")
 
 
-def executable_path(app_dir: Path) -> Path:
-    system = platform.system()
-    machine = platform.machine().lower()
-    if system not in {"Windows", "Linux"}:
-        raise RuntimeError(f"AI Buddy does not support {system} yet.")
-    if machine not in {"amd64", "x86_64"}:
+def platform_suffix(system: str, machine: str) -> str:
+    machine = machine.lower()
+    if system == "Windows":
+        if machine in {"amd64", "x86_64"}:
+            return "windows-x86_64"
         raise RuntimeError(f"AI Buddy does not support the {machine} architecture yet.")
-    binary_name = "AiBuddy.exe" if system == "Windows" else "ai-buddy"
+    if system == "Linux":
+        if machine in {"amd64", "x86_64"}:
+            return "linux-x86_64"
+        if machine in {"aarch64", "arm64"}:
+            return "linux-aarch64"
+        raise RuntimeError(f"AI Buddy does not support the {machine} architecture yet.")
+    raise RuntimeError(f"AI Buddy does not support {system} yet.")
+
+
+def executable_path(app_dir: Path) -> Path:
+    suffix = platform_suffix(platform.system(), platform.machine())
+    binary_name = "AiBuddy.exe" if suffix.startswith("windows-") else "ai-buddy"
     return app_dir / binary_name
 
 
-def launcher_asset_name(system: str) -> str:
-    if system == "Windows":
-        suffix = "windows-x86_64"
-    elif system == "Linux":
-        suffix = "linux-x86_64"
-    else:
-        raise RuntimeError(f"AI Buddy does not support {system} yet.")
+def launcher_asset_name(system: str, machine: str | None = None) -> str:
+    suffix = platform_suffix(system, machine or platform.machine())
     return f"AI-Buddy-launcher-{suffix}.zip"
 
 
@@ -91,11 +96,13 @@ def fetch_latest_release() -> dict[str, object]:
     return payload
 
 
-def _find_release_asset(release: dict[str, object], system: str) -> dict[str, object]:
+def _find_release_asset(
+    release: dict[str, object], system: str, machine: str | None = None
+) -> dict[str, object]:
     assets = release.get("assets")
     if not isinstance(assets, list):
         raise RuntimeError("The latest GitHub release has no downloadable assets.")
-    expected_name = launcher_asset_name(system)
+    expected_name = launcher_asset_name(system, machine)
     for asset in assets:
         if isinstance(asset, dict) and asset.get("name") == expected_name:
             return asset
@@ -185,9 +192,10 @@ def install_release_update(
     executable: Path,
     release: dict[str, object],
     system: str,
+    machine: str | None = None,
 ) -> str:
     build_tag = _validate_build_tag(release.get("tag_name"))
-    asset = _find_release_asset(release, system)
+    asset = _find_release_asset(release, system, machine)
     payload = download_release_asset(asset)
     binary_name = "AiBuddy.exe" if system == "Windows" else "ai-buddy"
     binary, archive_mode = _release_binary(payload, build_tag, binary_name)
@@ -210,11 +218,12 @@ def install_release_update(
 
 def check_for_updates(app_dir: Path, executable: Path) -> str | None:
     system = platform.system()
+    machine = platform.machine()
     release = fetch_latest_release()
     latest_tag = _validate_build_tag(release.get("tag_name"))
     if _read_installed_build_tag(app_dir) == latest_tag and executable.is_file():
         return None
-    return install_release_update(app_dir, executable, release, system)
+    return install_release_update(app_dir, executable, release, system, machine)
 
 
 def show_launcher_status(message: str, warning: bool = False) -> None:

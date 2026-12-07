@@ -23,11 +23,21 @@ def build_tag() -> str | None:
     return f"build-{commit[:12].lower()}"
 
 
+def platform_suffix(system: str, machine: str) -> str:
+    machine = machine.lower()
+    if system == "Windows" and machine in {"amd64", "x86_64"}:
+        return "windows-x86_64"
+    if system == "Linux":
+        if machine in {"amd64", "x86_64"}:
+            return "linux-x86_64"
+        if machine in {"aarch64", "arm64"}:
+            return "linux-aarch64"
+    raise RuntimeError(f"AI Buddy does not support {system} ({machine}) yet.")
+
+
 def main() -> int:
     system = platform.system()
-    if system not in {"Windows", "Linux"}:
-        raise RuntimeError(f"AI Buddy does not support {system} yet.")
-    suffix = "windows-x86_64" if system == "Windows" else "linux-x86_64"
+    suffix = platform_suffix(system, platform.machine())
     binary_name = "AiBuddy.exe" if system == "Windows" else "ai-buddy"
     built_name = "ai-buddy.exe" if system == "Windows" else "ai-buddy"
     binary_candidates = (
