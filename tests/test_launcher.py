@@ -65,6 +65,8 @@ class LauncherUpdateTests(unittest.TestCase):
                 json.dumps({"build_tag": self.build_tag}),
             )
         payload = archive_buffer.getvalue()
+        if machine is None:
+            machine = "AMD64" if system == "Windows" else "x86_64"
         asset_name = launcher.launcher_asset_name(system, machine)
         release_url = (
             "https://github.com/UsualGothubGeek92735/AutoDesktopAi/releases/download/"
@@ -84,7 +86,8 @@ class LauncherUpdateTests(unittest.TestCase):
         return release, payload
 
     @patch.object(launcher.platform, "system", return_value="Windows")
-    def test_installs_and_records_the_latest_release(self, _system):
+    @patch.object(launcher.platform, "machine", return_value="AMD64")
+    def test_installs_and_records_the_latest_release(self, _machine, _system):
         with tempfile.TemporaryDirectory() as directory:
             app_dir = Path(directory)
             executable = app_dir / "AiBuddy.exe"
@@ -108,7 +111,8 @@ class LauncherUpdateTests(unittest.TestCase):
             self.assertIn(self.build_tag, message)
 
     @patch.object(launcher.platform, "system", return_value="Windows")
-    def test_current_release_does_not_download_again(self, _system):
+    @patch.object(launcher.platform, "machine", return_value="AMD64")
+    def test_current_release_does_not_download_again(self, _machine, _system):
         with tempfile.TemporaryDirectory() as directory:
             app_dir = Path(directory)
             executable = app_dir / "AiBuddy.exe"
@@ -129,7 +133,10 @@ class LauncherUpdateTests(unittest.TestCase):
             download.assert_not_called()
 
     @patch.object(launcher.platform, "system", return_value="Windows")
-    def test_rejects_bad_checksum_without_replacing_installed_executable(self, _system):
+    @patch.object(launcher.platform, "machine", return_value="AMD64")
+    def test_rejects_bad_checksum_without_replacing_installed_executable(
+        self, _machine, _system
+    ):
         with tempfile.TemporaryDirectory() as directory:
             app_dir = Path(directory)
             executable = app_dir / "AiBuddy.exe"
@@ -160,7 +167,8 @@ class LauncherUpdateTests(unittest.TestCase):
         urlopen.assert_not_called()
 
     @patch.object(launcher.platform, "system", return_value="Linux")
-    def test_linux_update_keeps_the_executable_bit(self, _system):
+    @patch.object(launcher.platform, "machine", return_value="x86_64")
+    def test_linux_update_keeps_the_executable_bit(self, _machine, _system):
         with tempfile.TemporaryDirectory() as directory:
             app_dir = Path(directory)
             executable = app_dir / "ai-buddy"
